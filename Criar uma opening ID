@@ -1,0 +1,135 @@
+# -*- coding: utf-8 -*-
+"""
+Cria uma Opening em um Job no Greenhouse Harvest de forma segura para compartilhar:
+- Lê credenciais e IDs de variáveis de ambiente (nada sensível no código)
+- Usa custom fields *genéricos* por name_key (troque pelos da sua instância)
+- Idempotência: não recria se a opening_id já existir
+- Dry-run: defina DRY_RUN=1 para só montar e exibir o payload
+"""
+
+import os
+import sys
+import json
+import requests
+from typing import Dict, List, Optional
+
+BASE = "https://harvest.greenhouse.io/v1"
+
+# -------- Helpers de ambiente --------
+def env(name: str, required: bool = True, default: Optional[str] = None) -> Optional[str]:
+    val = os.getenv(name, default)
+    if required and not val:
+        raise ValueError(f"Defina a variável de ambiente: {name}")
+    return val
+
+API_KEY   = env("GH_API_KEY")                # sua API key (não base64)
+USER_ID   = env("GH_USER_ID", required=False)  #On-Behalf-Of
+JOB_ID    = env("GH_JOB_ID")                 # ex: "4512125002"
+OPENING_ID= env("GH_OPENING_ID")             # ex: "2040-100"
+DRY_RUN   = os.getenv("DRY_RUN", "0") == "1"
+
+# -------- Sessão HTTP com Basic Auth --------
+session = requests.Session()
+session.auth = (API_KEY, "")  # Basic Auth: username=API_KEY, password=""
+session.headers.update({"Content-Type": "application/json"})
+if USER_ID:
+    session.headers.update({"On-Behalf-Of": USER_ID})
+
+def _req(method: str, path: str, **kwargs):
+    url = f"{BASE}{path}"
+    r = session.request(method, url, **kwargs)
+    if not r.ok:
+        raise RuntimeError(f"{method} {path} -> {r.status_code} | {r.text}")
+    if r.content:
+        ct = r.headers.get("Content-Type","")
+        if ct.startswith("application/json"):
+            return r.json()
+    return None
+
+# -------- Custom Fields (Openings) --------
+def list_opening_custom_fields() -> List[dict]:
+    """Lista metadados de custom fields disponíveis para openings."""
+    return _req("GET", "/custom_fields/opening") or []
+
+def build_custom_fields_payload(name_to_value: Dict[str, object]) -> List[dict]:
+    """
+    Constrói payload [{id, value}] a partir de {name_key: value}.
+    Observação: 'name_key' precisa existir na sua instância.
+    """
+    all_fields = list_opening_custom_fields()
+    id_map = {f.get("name_key"): f.get("id") for f in all_fields if f.get("name_key") and f.get("id")}
+    payload = []
+    missing = []
+    for nk, val in name_to_value.items():
+        if nk not in id_map:
+            missing.append(nk)
+        else:
+            payload.append({"id": id_map[nk], "value": val})
+    if missing:
+        raise KeyError(f"Custom fields não encontrados (name_key): {missing}")
+    return payload
+
+# -------- Job Openings --------
+def list_job_openings(job_id: str) -> List[dict]:
+    """Retorna as openings de um job (para checagem idempotente)."""
+    return _req("GET", f"/jobs/{job_id}/openings") or []
+
+def opening_exists(job_id: str, opening_id: str) -> bool:
+    """Verifica se já existe uma opening com 'opening_id' (string legível)."""
+    for op in list_job_openings(job_id):
+        # alguns tenants retornam como 'opening_id', outros podem usar 'id' (int) + 'opening_id' (string)
+        if str(op.get("opening_id") or "").strip() == str(opening_id).strip():
+            return True
+    return False
+
+def create_opening(job_id: str, opening_id: str, custom_payload: List[dict]) -> dict:
+    """Cria a opening no job informado."""
+    body = {
+        "openings": [
+            {
+                "opening_id":   opening_id,
+                "custom_fields": custom_payload
+            }
+        ]
+    }
+    if DRY_RUN:
+        print("🧪 DRY-RUN ativo. Payload que seria enviado a /jobs/{job_id}/openings:\n")
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        return {"dry_run": True, "payload": body}
+
+    resp = _req("POST", f"/jobs/{job_id}/openings", json=body)
+    return resp
+
+# -------- Main --------
+if __name__ == "__main__":
+    # 🔧 EXEMPLO DE MAPEAMENTO *GENÉRICO* (troque pelos seus name_key reais):
+    # Dicas de name_key comuns (exemplos): "origin", "position_level", "process_type",
+    # "cost_center", "diversity_sourcing"
+    generic_custom_values = {
+        "origin":            "Replacement",  # single_select (exemplo)
+        "position_level":    "Senior",       # single_select (exemplo)
+        "process_type":      "Rotation",     # single_select (se existir)
+        "cost_center":       "CC-0001",      # texto (exemplo)
+        "diversity_sourcing": True           # boolean (exemplo)
+    }
+
+    print("🔎 Checando custom fields disponíveis para openings...")
+    try:
+        custom_payload = build_custom_fields_payload(generic_custom_values)
+    except KeyError as e:
+        print("❌ Falha ao montar payload de custom fields.")
+        print(str(e))
+        sys.exit(1)
+
+    print("🔁 Verificando se a opening já existe...")
+    if opening_exists(JOB_ID, OPENING_ID):
+        print(f"ℹ️ A opening_id '{OPENING_ID}' já existe no job '{JOB_ID}'. Nada a criar.")
+        sys.exit(0)
+
+    print("🚀 Criando opening...")
+    try:
+        result = create_opening(JOB_ID, OPENING_ID, custom_payload)
+        print("✅ Sucesso!\n", json.dumps(result, ensure_ascii=False, indent=2))
+    except Exception as err:
+        print("❌ Erro ao criar opening:", err)
+        sys.exit(2)
